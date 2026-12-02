@@ -18,13 +18,9 @@ jobs:
         include:
           - variant: base          # upstream 5.x without the PR
             toolset: "14.29"
-          - variant: pr            # upstream 5.x + PR, MSVC 2019 like the PR CI
+          - variant: pr-fixed      # upstream 5.x + PR with the memcpy change undone, MSVC 2019
             toolset: "14.29"
-          - variant: pr-nofetch    # PR with the x86 fetch block compiled out
-            toolset: "14.29"
-          - variant: pr-nomemcpy   # PR with the BORDER_TRANSPARENT memcpy change undone
-            toolset: "14.29"
-          - variant: pr-vs2022     # PR built with the default MSVC 2022 compiler
+          - variant: pr-fixed-vs2022  # same, built with the default MSVC 2022 compiler
             toolset: ""
     steps:
       - name: Get sources
@@ -43,24 +39,28 @@ jobs:
           fi
           echo "- CPU: $PROCESSOR_IDENTIFIER" >> ../info.md
 
-      - name: Apply variant
-        if: matrix.variant == 'pr-nofetch' || matrix.variant == 'pr-nomemcpy'
+      - name: Undo the memcpy change
+        if: startsWith(matrix.variant, 'pr-fixed')
         shell: python
         run: |
           p = "src/modules/imgproc/src/warp_kernels.simd.hpp"
-          s = open(p, encoding="utf-8", newline="").read()
-          if "${{ matrix.variant }}" == "pr-nofetch":
-              old = "#if !CV_SIMD_FP16 && CV_SSE2 && (CV_SIMD_WIDTH == 16 || (CV_SIMD_WIDTH == 32 && CV_AVX2))"
-              new = "#if 0 && !CV_SIMD_FP16 && CV_SSE2 && (CV_SIMD_WIDTH == 16 || (CV_SIMD_WIDTH == 32 && CV_AVX2))"
+          raw = open(p, encoding="utf-8", newline="").read()
+          crlf = "\r\n" in raw
+          s = raw.replace("\r\n", "\n")
+          old = ("        if (dlen == BATCH)\n"
+                 "            memcpy(dst, outbuf, BATCH*NCHANNELS*sizeof(dst[0]));\n"
+                 "        else\n"
+                 "            memcpy(dst, outbuf, dlen*NCHANNELS*sizeof(dst[0]));\n")
+          new = "        memcpy(dst, outbuf, dlen*NCHANNELS*sizeof(dst[0]));\n"
+          if s.count(old) == 1:
+              s = s.replace(old, new)
+              print("memcpy change undone")
           else:
-              old = ("        if (dlen == BATCH)\n"
-                     "            memcpy(dst, outbuf, BATCH*NCHANNELS*sizeof(dst[0]));\n"
-                     "        else\n"
-                     "            memcpy(dst, outbuf, dlen*NCHANNELS*sizeof(dst[0]));\n")
-              new = "        memcpy(dst, outbuf, dlen*NCHANNELS*sizeof(dst[0]));\n"
-          assert s.count(old) == 1, "pattern not found"
-          open(p, "w", encoding="utf-8", newline="").write(s.replace(old, new))
-          print("applied ${{ matrix.variant }}")
+              assert old not in s and new in s, "unexpected source"
+              print("memcpy change already undone in the PR")
+          if crlf:
+              s = s.replace("\n", "\r\n")
+          open(p, "w", encoding="utf-8", newline="").write(s)
 
       - name: Find Visual Studio and install the MSVC 2019 toolset if needed
         shell: pwsh
@@ -109,9 +109,9 @@ jobs:
               name=${mode%%|*}; dis=${mode#*|}
               OPENCV_CPU_DISABLE="$dis" ./build/bin/opencv_test_imgproc.exe --gtest_filter="$F" > "log-${{ matrix.variant }}-$name.txt" 2>&1 || true
               log="log-${{ matrix.variant }}-$name.txt"
-              echo "- **$name**: $(grep -E '^\[  (PASSED|FAILED)  \] [0-9]+ test' "$log" | tr -d '\r' | tr '\n' ' ')"
-              grep -E '^\[  FAILED  \] ' "$log" | grep -v ' ms)' | grep -v 'listed below' | tr -d '\r' | sed 's/^/    - /' | head -20
-              grep -E 'error: |Error in|Tuple' "$log" | tr -d '\r' | sed 's/^.*modules/    - modules/' | head -8
+              echo "- **$name**: $(grep -E '^\[  (PASSED|FAILED)  \] [0-9]+ test' "$log" | tr -d '\r' | tr '\n' ' ' || true)"
+              { grep -E '^\[  FAILED  \] ' "$log" | grep -v ' ms)' | grep -v 'listed below' | tr -d '\r' | sed 's/^/    - /' | head -20; } || true
+              { grep -E 'error: |Error in|Tuple' "$log" | tr -d '\r' | sed 's/^.*modules/    - modules/' | head -8; } || true
             done
             echo
           } > "$out"
@@ -137,7 +137,7 @@ jobs:
           merge-multiple: true
       - name: Summary
         run: |
-          for v in base pr pr-nofetch pr-nomemcpy pr-vs2022; do
+          for v in base pr-fixed pr-fixed-vs2022; do
             if [ -f "results-$v.md" ]; then cat "results-$v.md"; else echo "### $v"; echo "- no results (job failed before tests)"; echo; fi
           done > summary.md
           cat summary.md
